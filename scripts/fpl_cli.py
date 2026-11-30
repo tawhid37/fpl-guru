@@ -17,6 +17,15 @@ import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
 
+# Windows pipes/consoles default to the locale encoding (e.g. cp1252), which
+# cannot encode live-data characters like "Muharemović" or "£". Force UTF-8
+# output so printing squad/news data never crashes with UnicodeEncodeError.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass  # stream does not support reconfigure (e.g. replaced stdout)
+
 USER_AGENT = "Mozilla/5.0 (compatible; FPLGuruSkill/1.0)"
 FPL_BASE = "https://fantasy.premierleague.com/api"
 LIVEFPL_PRICES_URL = "https://livefpl.us/api/prices.json"
