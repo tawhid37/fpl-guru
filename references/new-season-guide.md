@@ -2,6 +2,8 @@
 
 Use this guide when a manager is starting from GW1 or rebuilding before Gameweek 1 deadline.
 
+> Before GW1, `matchup` clean-sheet/goal odds are based on league-average priors — use them to compare relative team strength, not as exact bookmaker odds.
+
 ## 1. Pre-GW1 Rule Verification
 Before recommending GW1 structure, verify if the new season introduced any scoring, chip, FT, or price changes on `premierleague.com` and cache the summary in `~/.fpl-guru/season_rules.md`.
 

@@ -38,3 +38,17 @@ Adapt every recommendation to the user's **goal** (`overall` vs `league` vs `h2h
 - **Captaincy:**
   - When defending rank/league lead: stick close to high-EO template captains unless a clear fixture gap exists.
   - When chasing: target high-xGI differentials in `FDR 2` matchups when the template captain faces `FDR 4–5` away.
+
+---
+
+## 4. Matchup, Home/Away Splits & H2H Decision Rules
+
+- **Venue Splits Beat Static FDR:** Always check `matchup` before 50/50 GK/DEF benching or captaincy calls. Teams frequently show huge Home vs Away swings (e.g., `0.5 GA/g` at Home vs `1.8+ GA/g` Away) that static FPL FDR hides.
+- **Live Odds vs Model Estimate:** `matchup` odds can come from live sharp market data or the built-in model. If the source says `Local-Poisson`, present those numbers as model estimates, not live bookmaker odds.
+- **Split Attacker vs Defender FDR:** A team can be `AttFDR 4` (tight low-block defense) yet `DefFDR 2` (low attacking threat) — do not group attackers and defenders under one generic FDR number.
+- **Poisson Clean Sheet & Projected Goals Benchmarks:**
+  - `CS% >= 38%` (`opp λ <= 0.97`): Strong Defender/GK start or double-up spot.
+  - `ProjG >= 2.00`: Prime Captaincy / Triple Captain / attacking double-up target.
+- **H2H Signal vs Noise:**
+  - **Use as Tie-Breaker / Warning Flag:** Last **2–4 PL meetings** under the current managers/tactical setup (e.g., a big-6 high-line team repeatedly failing to keep a CS against a fast counter-attacking bogey side -> avoid double defense or DEF captain).
+  - **Ignore:** 3–5+ year old H2H records where managers and squads have turned over.

@@ -46,7 +46,7 @@ Never rely solely on the FPL percentage flag. Follow this exact order:
 
 ---
 
-## 3. Mini-League, Rival & H2H Comparison Protocol
+## 3. Mini-League & Rival Comparison Protocol
 
 - **Private Leagues Discovery:** `https://fantasy.premierleague.com/api/entry/{team_id}/` lists `leagues.classic` (`league_type == "x"`) and `leagues.h2h`. Let the user pick by league name rather than hunting IDs.
 - **Classic Leagues:** Fetch `https://fantasy.premierleague.com/api/leagues-classic/{league_id}/standings/`. Sample **Top 3–5 + immediate neighbors around the user** (max 6 rivals) to avoid rate limits and token bloat.

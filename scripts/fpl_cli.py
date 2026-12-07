@@ -28,6 +28,10 @@ for _stream in (sys.stdout, sys.stderr):
 
 USER_AGENT = "Mozilla/5.0 (compatible; FPLGuruSkill/1.0)"
 FPL_BASE = "https://fantasy.premierleague.com/api"
+FPLJOE_PROJECTIONS_URL = (
+    "https://www.fpljoe.com/api/odds/projections"
+    "?competition=premier-league&season={season}&scope=season%3A{season}"
+)
 LIVEFPL_PRICES_URL = "https://livefpl.us/api/prices.json"
 FPL_PAGE_PRICES_URL = "https://fpl.page/price-changes"
 FPLSTATS_URL = "https://fplstats.co/"
@@ -210,6 +214,407 @@ def fmt_gw_fixtures(fix_list):
     return "+".join(f"{opp}({'H' if h else 'A'},{fdr})" for opp, h, fdr in fix_list)
 
 
+# ---------- Poisson, Venue-Split & Market Probability Engine ----------
+
+def poisson_pmf(lam, k):
+    """Exact Poisson probability P(X = k) for expected goals lam."""
+    lam = max(0.05, min(6.0, float(lam)))
+    return math.exp(-lam) * (lam ** k) / math.factorial(k)
+
+
+def clean_sheet_prob(opp_lam):
+    """Probability of conceding 0 goals under Poisson: P(X = 0) = exp(-lambda_opp)."""
+    opp_lam = max(0.05, min(6.0, float(opp_lam)))
+    return math.exp(-opp_lam)
+
+
+def match_outcome_probs(lam_h, lam_a, max_goals=8):
+    """
+    Compute (p_home_win, p_draw, p_away_win, top_3_scorelines) from Poisson goal expectations.
+    Each scoreline entry is (home_goals, away_goals, probability).
+    """
+    p_h_vec = [poisson_pmf(lam_h, i) for i in range(max_goals + 1)]
+    p_a_vec = [poisson_pmf(lam_a, j) for j in range(max_goals + 1)]
+    p_hw = p_dr = p_aw = 0.0
+    scores = []
+    for i, ph in enumerate(p_h_vec):
+        for j, pa in enumerate(p_a_vec):
+            p = ph * pa
+            scores.append((i, j, p))
+            if i > j:
+                p_hw += p
+            elif i == j:
+                p_dr += p
+            else:
+                p_aw += p
+    total = p_hw + p_dr + p_aw or 1.0
+    scores.sort(key=lambda x: x[2], reverse=True)
+    top3 = [(i, j, p / total) for i, j, p in scores[:3]]
+    return p_hw / total, p_dr / total, p_aw / total, top3
+
+
+def _quantile_fdr(values_by_tid, higher_is_harder=True):
+    """Map 20 teams into FPL-style 1..5 FDR tiers based on sorted rank."""
+    ordered = sorted(values_by_tid.items(), key=lambda x: x[1], reverse=not higher_is_harder)
+    n = max(1, len(ordered))
+    tiers = {}
+    for idx, (tid, _) in enumerate(ordered):
+        pct = (idx + 0.5) / n
+        if pct <= 0.20:
+            tiers[tid] = 1
+        elif pct <= 0.45:
+            tiers[tid] = 2
+        elif pct <= 0.70:
+            tiers[tid] = 3
+        elif pct <= 0.90:
+            tiers[tid] = 4
+        else:
+            tiers[tid] = 5
+    return tiers
+
+
+def build_venue_team_model(boot, fixtures):
+    """
+    Self-contained Home/Away Venue-Split & Poisson Strength model using official FPL data.
+    Always works even if external odds sites (e.g. fpljoe.com) go offline.
+    """
+    teams = boot.get("teams", [])
+    t_ids = [t["id"] for t in teams]
+    finished = [
+        f for f in fixtures
+        if f.get("finished") and f.get("team_h_score") is not None and f.get("team_a_score") is not None
+    ]
+    finished.sort(key=lambda f: (f.get("event") or 0, f.get("kickoff_time") or ""))
+
+    n_fin = len(finished)
+    if n_fin >= 10:
+        avg_h = sum(f["team_h_score"] for f in finished) / n_fin
+        avg_a = sum(f["team_a_score"] for f in finished) / n_fin
+    else:
+        avg_h, avg_a = 1.50, 1.22
+    avg_h = max(0.8, avg_h)
+    avg_a = max(0.7, avg_a)
+    neutral_mu = (avg_h + avg_a) / 2.0
+    home_mult = max(1.02, min(1.30, math.sqrt(avg_h / avg_a)))
+
+    # Accumulate Home & Away splits from finished fixtures
+    splits = {
+        tid: {
+            "h_n": 0, "h_gf": 0, "h_ga": 0, "h_cs": 0, "h_res": [],
+            "a_n": 0, "a_gf": 0, "a_ga": 0, "a_cs": 0, "a_res": [],
+        }
+        for tid in t_ids
+    }
+    teams_short = {t["id"]: t["short_name"] for t in teams}
+    for f in finished:
+        h, a = f["team_h"], f["team_a"]
+        hs, as_ = int(f["team_h_score"]), int(f["team_a_score"])
+        if h in splits:
+            s = splits[h]
+            s["h_n"] += 1; s["h_gf"] += hs; s["h_ga"] += as_
+            if as_ == 0:
+                s["h_cs"] += 1
+            tag = "W" if hs > as_ else ("D" if hs == as_ else "L")
+            s["h_res"].append(f"{tag}{hs}-{as_}({teams_short.get(a, '?')})")
+        if a in splits:
+            s = splits[a]
+            s["a_n"] += 1; s["a_gf"] += as_; s["a_ga"] += hs
+            if hs == 0:
+                s["a_cs"] += 1
+            tag = "W" if as_ > hs else ("D" if as_ == hs else "L")
+            s["a_res"].append(f"{tag}{as_}-{hs}({teams_short.get(h, '?')})")
+
+    # Team-level xG and xGC per 90 from bootstrap elements (smooths finishing variance)
+    el_xg_sum = {tid: 0.0 for tid in t_ids}
+    el_xgc_sum = {tid: 0.0 for tid in t_ids}
+    el_min_sum = {tid: 0 for tid in t_ids}
+    for el in boot.get("elements", []):
+        tid = el["team"]
+        if tid in el_xg_sum:
+            el_xg_sum[tid] += float(el.get("expected_goals") or 0)
+            el_xgc_sum[tid] += float(el.get("expected_goals_conceded") or 0)
+            el_min_sum[tid] += int(el.get("minutes") or 0)
+
+    # Bayesian shrinkage attack & defense strengths at Home and Away
+    prior_k = 5.0
+    att_home, def_home, att_away, def_away = {}, {}, {}, {}
+    opp_att_home_val, opp_att_away_val = {}, {}
+    opp_def_home_val, opp_def_away_val = {}, {}
+
+    for tid in t_ids:
+        s = splits[tid]
+        mp = s["h_n"] + s["a_n"]
+        mins90 = el_min_sum[tid] / 90.0
+        if mp >= 3 and mins90 >= 15:
+            xg_pg = el_xg_sum[tid] / mp
+            # expected_goals_conceded is summed across all 11 players on pitch, so dividing by total mins90 cancels the 11x factor
+            xgc_pg = el_xgc_sum[tid] / mins90
+        else:
+            xg_pg, xgc_pg = neutral_mu, neutral_mu
+
+        # Prior blends league average (55%) with team season xG/xGC (45%)
+        prior_att_h = 0.55 * avg_h + 0.45 * (xg_pg * home_mult)
+        prior_def_h = 0.55 * avg_a + 0.45 * (xgc_pg / home_mult)
+        prior_att_a = 0.55 * avg_a + 0.45 * (xg_pg / home_mult)
+        prior_def_a = 0.55 * avg_h + 0.45 * (xgc_pg * home_mult)
+
+        gf_h_rate = (s["h_gf"] + prior_k * prior_att_h) / (s["h_n"] + prior_k)
+        ga_h_rate = (s["h_ga"] + prior_k * prior_def_h) / (s["h_n"] + prior_k)
+        gf_a_rate = (s["a_gf"] + prior_k * prior_att_a) / (s["a_n"] + prior_k)
+        ga_a_rate = (s["a_ga"] + prior_k * prior_def_a) / (s["a_n"] + prior_k)
+
+        att_home[tid] = gf_h_rate / avg_h
+        def_home[tid] = ga_h_rate / avg_a
+        att_away[tid] = gf_a_rate / avg_a
+        def_away[tid] = ga_a_rate / avg_h
+
+        # Opponent-facing ratings for split FDR:
+        # Attacker facing tid Away (at tid's home) cares about tid's home GA rate; higher GA = easier = lower FDR
+        opp_def_away_val[tid] = ga_h_rate
+        opp_def_home_val[tid] = ga_a_rate
+        # Defender facing tid Away (at tid's home) cares about tid's home GF rate; higher GF = harder = higher FDR
+        opp_att_away_val[tid] = gf_h_rate
+        opp_att_home_val[tid] = gf_a_rate
+
+    split_fdr = {
+        ("attack", "home"): _quantile_fdr(opp_def_home_val, higher_is_harder=False),
+        ("attack", "away"): _quantile_fdr(opp_def_away_val, higher_is_harder=False),
+        ("defense", "home"): _quantile_fdr(opp_att_home_val, higher_is_harder=True),
+        ("defense", "away"): _quantile_fdr(opp_att_away_val, higher_is_harder=True),
+    }
+
+    return {
+        "avg_h": avg_h,
+        "avg_a": avg_a,
+        "neutral_mu": neutral_mu,
+        "home_mult": home_mult,
+        "splits": splits,
+        "att_home": att_home,
+        "def_home": def_home,
+        "att_away": att_away,
+        "def_away": def_away,
+        "split_fdr": split_fdr,
+    }
+
+
+def predict_match_local(venue_model, home_id, away_id):
+    """Return (lambda_home, lambda_away, p_home_cs, p_away_cs) from local Poisson model."""
+    lam_h = venue_model["avg_h"] * venue_model["att_home"].get(home_id, 1.0) * venue_model["def_away"].get(away_id, 1.0)
+    lam_a = venue_model["avg_a"] * venue_model["att_away"].get(away_id, 1.0) * venue_model["def_home"].get(home_id, 1.0)
+    lam_h = max(0.15, min(4.5, lam_h))
+    lam_a = max(0.15, min(4.5, lam_a))
+    return lam_h, lam_a, clean_sheet_prob(lam_a), clean_sheet_prob(lam_h)
+
+
+def _safe_float(value):
+    """Convert to float, returning None for missing/non-numeric external feed values."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int(value):
+    """Convert to int, returning None for missing/non-numeric external feed values."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_fpljoe_payload(raw):
+    """Parse raw fpljoe.com projections JSON into sharp-market, extended model, and split-FDR lookups."""
+    if not isinstance(raw, dict):
+        return None
+
+    fd = raw.get("fixtureDifficulty") or {}
+    if not isinstance(fd, dict):
+        fd = {}
+    joe_tid_to_code = {
+        t["teamId"]: t["abbreviation"]
+        for t in (fd.get("teams") or [])
+        if isinstance(t, dict) and "teamId" in t and "abbreviation" in t
+    }
+
+    sharp_fix = {}
+    periods = raw.get("projectionsByPeriod") or {}
+    if not isinstance(periods, dict):
+        periods = {}
+    for gw_str, period_obj in periods.items():
+        if not str(gw_str).isdigit() or not isinstance(period_obj, dict):
+            continue
+        gw = int(gw_str)
+        for fx in period_obj.get("fixtures") or []:
+            if not isinstance(fx, dict):
+                continue
+            hc, ac = fx.get("homeTeamCode"), fx.get("awayTeamCode")
+            lam_h, lam_a = _safe_float(fx.get("lambdaHome")), _safe_float(fx.get("lambdaAway"))
+            if not (hc and ac and lam_h is not None and lam_a is not None):
+                continue
+            p_h_cs, p_a_cs = _safe_float(fx.get("pHomeCs")), _safe_float(fx.get("pAwayCs"))
+            sharp_fix[(gw, hc, ac)] = {
+                "lam_h": lam_h,
+                "lam_a": lam_a,
+                "p_h_cs": p_h_cs if p_h_cs is not None else clean_sheet_prob(lam_a),
+                "p_a_cs": p_a_cs if p_a_cs is not None else clean_sheet_prob(lam_h),
+            }
+
+    ext_teams = {}
+    spm = raw.get("supplementalProjectionModels") or {}
+    model_obj = None
+    if isinstance(spm, dict):
+        model_obj = spm.get("pl-v1.1") or (next(iter(spm.values()), None) if spm else None)
+    if isinstance(model_obj, dict):
+        for trow in model_obj.get("teams") or []:
+            if not isinstance(trow, dict):
+                continue
+            code = joe_tid_to_code.get(trow.get("teamId"))
+            if code:
+                ext_teams[code] = {
+                    "goals": trow.get("goals") or [],
+                    "cs": trow.get("cleanSheets") or [],
+                }
+
+    split_fdr = {}
+    split_obj = fd.get("split") or {}
+    if not isinstance(split_obj, dict):
+        split_obj = {}
+    for kind in ("attack", "defense"):
+        kind_obj = split_obj.get(kind) or {}
+        if not isinstance(kind_obj, dict):
+            continue
+        for trow in kind_obj.get("teams") or []:
+            if not isinstance(trow, dict):
+                continue
+            code = joe_tid_to_code.get(trow.get("teamId"))
+            fmap = trow.get("fixtureDifficulty") or {}
+            if not (code and isinstance(fmap, dict)):
+                continue
+            home_fdr, away_fdr = _safe_int(fmap.get("home")), _safe_int(fmap.get("away"))
+            if home_fdr is not None:
+                split_fdr[(kind, code, "home")] = home_fdr
+            if away_fdr is not None:
+                split_fdr[(kind, code, "away")] = away_fdr
+
+    return {
+        "sharp_fix": sharp_fix,
+        "ext_teams": ext_teams,
+        "split_fdr": split_fdr,
+        "snapshot_ts": raw.get("latestSnapshotTs") or raw.get("serverNow"),
+    }
+
+
+def get_fpljoe_data(season_label, refresh=False):
+    """
+    Optional live sharp-market overlay from fpljoe.com.
+    Returns parsed lookup dict or None if unavailable (never blocks CLI).
+    """
+    if not season_label or "/" not in season_label:
+        return None
+    season_slug = season_label.replace("/", "-")
+    url = FPLJOE_PROJECTIONS_URL.format(season=season_slug)
+    try:
+        raw, _ = fetch_json_cached(url, f"fpljoe_{season_slug}", ttl=1800, force_refresh=refresh)
+    except Exception:
+        return None
+    try:
+        return parse_fpljoe_payload(raw)
+    except Exception:
+        return None
+
+
+def resolve_match_projection(gw, home_id, away_id, teams_map, venue_model, joe_data):
+    """
+    Resolve (lam_h, lam_a, p_h_cs, p_a_cs, att_fdr_h, def_fdr_h, att_fdr_a, def_fdr_a, src).
+    Priority: FPLJoe sharp market -> FPLJoe extended model -> Local Poisson Venue-Split.
+    """
+    hc = teams_map[home_id]["short_name"]
+    ac = teams_map[away_id]["short_name"]
+
+    # Local split FDRs as baseline
+    l_att_h = venue_model["split_fdr"][("attack", "home")].get(away_id, 3)
+    l_def_h = venue_model["split_fdr"][("defense", "home")].get(away_id, 3)
+    l_att_a = venue_model["split_fdr"][("attack", "away")].get(home_id, 3)
+    l_def_a = venue_model["split_fdr"][("defense", "away")].get(home_id, 3)
+
+    if joe_data:
+        sf = joe_data["split_fdr"]
+        att_h = sf.get(("attack", ac, "home"), l_att_h)
+        def_h = sf.get(("defense", ac, "home"), l_def_h)
+        att_a = sf.get(("attack", hc, "away"), l_att_a)
+        def_a = sf.get(("defense", hc, "away"), l_def_a)
+    else:
+        att_h, def_h, att_a, def_a = l_att_h, l_def_h, l_att_a, l_def_a
+
+    if joe_data and (gw, hc, ac) in joe_data["sharp_fix"]:
+        row = joe_data["sharp_fix"][(gw, hc, ac)]
+        return row["lam_h"], row["lam_a"], row["p_h_cs"], row["p_a_cs"], att_h, def_h, att_a, def_a, "FPLJoe-Sharp"
+
+    if joe_data and gw and 1 <= gw <= 38:
+        ht = joe_data["ext_teams"].get(hc)
+        at = joe_data["ext_teams"].get(ac)
+        if ht and at and len(ht["goals"]) >= gw and len(at["goals"]) >= gw:
+            lh_val = _safe_float(ht["goals"][gw - 1])
+            la_val = _safe_float(at["goals"][gw - 1])
+            phc = ht["cs"][gw - 1] if len(ht["cs"]) >= gw else None
+            pac = at["cs"][gw - 1] if len(at["cs"]) >= gw else None
+            if lh_val is not None and la_val is not None:
+                phc_val, pac_val = _safe_float(phc), _safe_float(pac)
+                return (
+                    lh_val,
+                    la_val,
+                    phc_val if phc_val is not None else clean_sheet_prob(la_val),
+                    pac_val if pac_val is not None else clean_sheet_prob(lh_val),
+                    att_h, def_h, att_a, def_a,
+                    "FPLJoe-Model",
+                )
+
+    lh, la, phc, pac = predict_match_local(venue_model, home_id, away_id)
+    return lh, la, phc, pac, att_h, def_h, att_a, def_a, "Local-Poisson"
+
+
+def build_team_gw_projections(fixtures, start_gw, end_gw, teams_map, venue_model, joe_data):
+    """
+    Aggregate per-(team_id, gw) projected goals, clean sheet %, and role-split FDR.
+    Handles DGWs by summing expected goals and averaging/combining CS & FDR.
+    """
+    proj = {}
+    for f in fixtures:
+        gw = f.get("event")
+        if not gw or gw < start_gw or gw > end_gw:
+            continue
+        h, a = f["team_h"], f["team_a"]
+        lh, la, phc, pac, att_h, def_h, att_a, def_a, src = resolve_match_projection(
+            gw, h, a, teams_map, venue_model, joe_data
+        )
+        for tid, is_h, opp, gf, ga, cs, afdr, dfdr, static_fdr in (
+            (h, True, a, lh, la, phc, att_h, def_h, f["team_h_difficulty"]),
+            (a, False, h, la, lh, pac, att_a, def_a, f["team_a_difficulty"]),
+        ):
+            entry = proj.setdefault((tid, gw), {"matches": [], "lam_for": 0.0, "lam_ag": 0.0, "cs_sum": 0.0, "att_fdrs": [], "def_fdrs": [], "sources": set()})
+            entry["matches"].append((teams_map[opp]["short_name"], is_h, static_fdr, gf, cs))
+            entry["lam_for"] += gf
+            entry["lam_ag"] += ga
+            entry["cs_sum"] += cs
+            entry["att_fdrs"].append(afdr)
+            entry["def_fdrs"].append(dfdr)
+            entry["sources"].add(src)
+    return proj
+
+
+def _fmt_xcs(cs_sum):
+    """Format expected clean sheets consistently, avoiding a misleading >100% percentage in DGWs."""
+    return f"{cs_sum:.2f}xCS"
+
+
+def _projection_fallback_note(joe_data, sources):
+    if joe_data is None:
+        return "*Note: fpljoe.com unavailable; using self-contained Local-Poisson venue-split fallback.*"
+    if "Local-Poisson" in sources:
+        return "*Note: fpljoe.com lacks odds for this GW range; using self-contained Local-Poisson venue-split fallback.*"
+    return None
+
+
 def remaining_half_chips(chips_used, current_gw):
     """FPL 2-half chip format: 1 set (WC, FH, TC, BB) in GW1-19, fresh set in GW20-38."""
     all_chips = ["wildcard", "freehit", "3xc", "bboost"]
@@ -315,9 +720,14 @@ def cmd_brief(args):
 
     start_gw = nxt["id"] if nxt else curr_gw + 1
     gw_cols = [start_gw, start_gw + 1, start_gw + 2]
+    venue_model = build_venue_team_model(boot, fixtures)
+    joe_data = get_fpljoe_data(season, refresh=args.refresh)
+    team_proj = build_team_gw_projections(fixtures, start_gw, start_gw, teams_map, venue_model, joe_data)
+    proj_sources = sorted({s for v in team_proj.values() for s in v["sources"]})
+
     print("\n## Squad (15)")
-    print("| # | Pos | Player | Team | Now | Sell | Form | xGI | DEFCON | Status | Next 3 | PriceProg |")
-    print("|---:|:---:|:---|:---:|---:|---:|---:|---:|---:|:---|:---|---:|")
+    print("| # | Pos | Player | Team | Now | Sell | Form | xGI | DEFCON | Status | Next1 xG/xCS | Next 3 | PriceProg |")
+    print("|---:|:---:|:---|:---:|---:|---:|---:|---:|---:|:---|:---:|:---|---:|")
     unverified_sell = []
     for pk in picks_data["picks"]:
         el = el_map[pk["element"]]
@@ -332,10 +742,12 @@ def cmd_brief(args):
         st = el["status"] if ch is None else f"{el['status']}({ch}%)"
         if el.get("news"):
             st += f": {el['news'][:35]}"
+        p1 = team_proj.get((el["team"], start_gw))
+        p1_str = f"{p1['lam_for']:.2f}/{_fmt_xcs(p1['cs_sum'])}" if p1 else "-"
         n3 = " / ".join(fmt_gw_fixtures(fix_lookup.get(el["team"], {}).get(g, [])) for g in gw_cols)
         lp_row = livefpl_map.get(str(el["id"]))
         prog = f"{lp_row.get('progress_tonight', 0)*100:+.0f}%" if lp_row else "-"
-        print(f"| {slot} | {pos_map[el['element_type']]} | {el['web_name']}{role} | {tm} | £{el['now_cost']/10:.1f} | {sell_str} | {el['form']} | {el['expected_goal_involvements']} | {el.get('defensive_contribution', 0)} | {st} | {n3} | {prog} |")
+        print(f"| {slot} | {pos_map[el['element_type']]} | {el['web_name']}{role} | {tm} | £{el['now_cost']/10:.1f} | {sell_str} | {el['form']} | {el['expected_goal_involvements']} | {el.get('defensive_contribution', 0)} | {st} | {p1_str} | {n3} | {prog} |")
 
     if unverified_sell:
         print(f"\n*Note: Sell prices marked `*` ({', '.join(unverified_sell)}) are held since GW1/Wildcard so original buy price isn't in public transfers API; verify in FPL app if budget is tight by £0.1–0.3m.*")
@@ -348,7 +760,12 @@ def cmd_brief(args):
             print(f"- [Classic] {l['name']} (ID: `{l['id']}`) | Rank: {l.get('entry_rank')} (prev {l.get('entry_last_rank')})")
         for l in priv_h2h[:5]:
             print(f"- [H2H] {l['name']} (ID: `{l['id']}`) | Rank: {l.get('entry_rank')}")
-    print(f"\nSource: {FPL_BASE}/entry/{tid}/ (+ bootstrap-static, fixtures) | Fetched: {utc_now_str()}")
+    print("\n*Legend: xCS = expected clean sheets (can exceed 1.00 in a Double Gameweek).*")
+    fb_note = _projection_fallback_note(joe_data, proj_sources)
+    if fb_note:
+        print(f"\n{fb_note}")
+    src_tag = f" + {', '.join(proj_sources)}" if proj_sources else ""
+    print(f"\nSource: {FPL_BASE}/entry/{tid}/ (+ bootstrap-static, fixtures{src_tag}) | Fetched: {utc_now_str()}")
 
 
 def cmd_targets(args):
@@ -357,11 +774,18 @@ def cmd_targets(args):
     _, nxt = get_current_and_next_gw(boot)
     start_gw = nxt["id"] if nxt else 1
     gw_cols = list(range(start_gw, start_gw + args.gw_window))
+    season = detect_season_label(boot)
 
     teams_map = {t["id"]: t for t in boot["teams"]}
     fix_lookup = build_fixture_lookup(fixtures, teams_map)
+    venue_model = build_venue_team_model(boot, fixtures)
+    joe_data = get_fpljoe_data(season, refresh=args.refresh)
+    team_proj = build_team_gw_projections(fixtures, start_gw, gw_cols[-1], teams_map, venue_model, joe_data)
+
     pos_rev = {"GK": 1, "DEF": 2, "MID": 3, "FWD": 4}
-    pos_id = pos_rev[args.pos.upper()]
+    pos_up = args.pos.upper()
+    pos_id = pos_rev[pos_up]
+    is_defensive = pos_id in (1, 2)
     excl = {x.strip().upper() for x in (args.team_exclude or "").split(",") if x.strip()}
     max_cost = int(round(args.max_price * 10)) if args.max_price else 999
 
@@ -377,29 +801,47 @@ def cmd_targets(args):
         if t_short in excl:
             continue
 
-        fdrs = []
+        split_fdrs = []
+        proj_vals = []
         n_str = []
         for g in gw_cols:
             fl = fix_lookup.get(el["team"], {}).get(g, [])
             n_str.append(fmt_gw_fixtures(fl))
-            fdrs.extend([x[2] for x in fl] if fl else [5])
-        avg_fdr = sum(fdrs) / max(1, len(fdrs))
+            tp = team_proj.get((el["team"], g))
+            if tp:
+                split_fdrs.extend(tp["def_fdrs"] if is_defensive else tp["att_fdrs"])
+                proj_vals.append(tp["cs_sum"] if is_defensive else tp["lam_for"])
+            else:
+                split_fdrs.append(5)
+                proj_vals.append(0.0)
+        avg_fdr = sum(split_fdrs) / max(1, len(split_fdrs))
+        proj_metric = sum(proj_vals) / max(1, len(proj_vals))
         form = float(el["form"] or 0)
         ppg = float(el["points_per_game"] or 0)
         xgi = float(el["expected_goal_involvements"] or 0)
         defcon = float(el.get("defensive_contribution") or 0)
-        # Balanced fixture-adjusted score
-        fdr_bonus = (3.3 - avg_fdr) * 1.5
-        score = form * 0.5 + ppg * 0.4 + xgi * 0.2 + (defcon / 40.0) + fdr_bonus
-        scored.append((score, avg_fdr, el, t_short, " / ".join(n_str[:4])))
+
+        fdr_bonus = (3.3 - avg_fdr) * 1.4
+        proj_bonus = (proj_metric * 4.0) if is_defensive else (proj_metric * 0.9)
+        score = form * 0.5 + ppg * 0.4 + xgi * 0.2 + (defcon / 40.0) + fdr_bonus + proj_bonus
+        scored.append((score, avg_fdr, proj_metric, el, t_short, " / ".join(n_str[:4])))
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    print(f"# Top {args.pos.upper()} Targets (<= £{max_cost/10:.1f}m, mins >= {args.min_minutes}, next {args.gw_window} GWs from GW{start_gw})")
-    print("| Player | Team | Cost | Form | PPG | Pts | xGI | DEFCON | AvgFDR | Sel% | Status | Next 4 |")
-    print("|:---|:---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|:---|")
-    for _, avg_fdr, el, t_short, n4 in scored[: args.limit]:
-        print(f"| {el['web_name']} | {t_short} | £{el['now_cost']/10:.1f} | {el['form']} | {el['points_per_game']} | {el['total_points']} | {el['expected_goal_involvements']} | {el.get('defensive_contribution', 0)} | {avg_fdr:.2f} | {el['selected_by_percent']}% | {el['status']} | {n4} |")
-    print(f"\nSource: {FPL_BASE}/bootstrap-static/ & /fixtures/ | Fetched: {utc_now_str()}")
+    proj_col = "xCS/GW" if is_defensive else "AvgProjG"
+    fdr_col = "DefFDR" if is_defensive else "AttFDR"
+    print(f"# Top {pos_up} Targets (<= £{max_cost/10:.1f}m, mins >= {args.min_minutes}, next {args.gw_window} GWs from GW{start_gw})")
+    print(f"| Player | Team | Cost | Form | PPG | Pts | xGI | DEFCON | {fdr_col} | {proj_col} | Sel% | Status | Next 4 |")
+    print("|:---|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|:---|")
+    for _, avg_fdr, proj_m, el, t_short, n4 in scored[: args.limit]:
+        p_txt = f"{proj_m:.2f}"
+        print(f"| {el['web_name']} | {t_short} | £{el['now_cost']/10:.1f} | {el['form']} | {el['points_per_game']} | {el['total_points']} | {el['expected_goal_involvements']} | {el.get('defensive_contribution', 0)} | {avg_fdr:.2f} | {p_txt} | {el['selected_by_percent']}% | {el['status']} | {n4} |")
+    target_sources = sorted({s for v in team_proj.values() for s in v["sources"]})
+    print("\n*Legend: xCS = expected clean sheets (can exceed 1.00 in a Double Gameweek).*")
+    fb_note = _projection_fallback_note(joe_data, target_sources)
+    if fb_note:
+        print(f"\n{fb_note}")
+    src_note = " + fpljoe.com" if joe_data else " (Local-Poisson fallback)"
+    print(f"\nSource: {FPL_BASE}/bootstrap-static/ & /fixtures/{src_note} | Fetched: {utc_now_str()}")
 
 
 def cmd_chips(args):
@@ -793,6 +1235,184 @@ def cmd_league(args):
     print(f"\nSource: {FPL_BASE}/ (entry, picks, standings) | Fetched: {utc_now_str()}")
 
 
+CLUB_ALIASES = {
+    "manchester city": "MCI",
+    "man city": "MCI",
+    "manchester united": "MUN",
+    "man united": "MUN",
+    "man utd": "MUN",
+    "tottenham": "TOT",
+    "tottenham hotspur": "TOT",
+    "spurs": "TOT",
+    "nottingham forest": "NFO",
+    "nottm forest": "NFO",
+    "nott'm forest": "NFO",
+    "notts forest": "NFO",
+    "newcastle united": "NEW",
+    "brighton & hove albion": "BHA",
+    "brighton and hove albion": "BHA",
+    "west ham": "WHU",
+    "west ham united": "WHU",
+    "wolverhampton": "WOL",
+    "wolverhampton wanderers": "WOL",
+    "wolves": "WOL",
+    "leicester city": "LEI",
+    "leeds united": "LEE",
+    "ipswich town": "IPS",
+    "hull city": "HUL",
+    "coventry city": "COV",
+    "afc bournemouth": "BOU",
+}
+
+
+def _resolve_club(teams_map, query):
+    q = query.strip().lower()
+    if not q:
+        raise ValueError("Empty club query.")
+    for tid, t in teams_map.items():
+        if q == t["short_name"].lower() or q == t["name"].lower():
+            return tid
+    alias_code = CLUB_ALIASES.get(q)
+    if alias_code:
+        for tid, t in teams_map.items():
+            if t["short_name"].lower() == alias_code.lower():
+                return tid
+    prefix_matches = [
+        (tid, t) for tid, t in teams_map.items()
+        if t["name"].lower().startswith(q) or t["short_name"].lower().startswith(q)
+    ]
+    if len(prefix_matches) == 1:
+        return prefix_matches[0][0]
+    if len(prefix_matches) > 1:
+        opts = ", ".join(f"{t['name']} ({t['short_name']})" for _, t in prefix_matches)
+        raise ValueError(f"Ambiguous club '{query}'; matches: {opts}. Use exact name or 3-letter code.")
+    sub_matches = [
+        (tid, t) for tid, t in teams_map.items()
+        if q in t["name"].lower() or q in t["short_name"].lower()
+    ]
+    if len(sub_matches) == 1:
+        return sub_matches[0][0]
+    if len(sub_matches) > 1:
+        opts = ", ".join(f"{t['name']} ({t['short_name']})" for _, t in sub_matches)
+        raise ValueError(f"Ambiguous club '{query}'; matches: {opts}. Use exact name or 3-letter code.")
+    raise ValueError(f"Club '{query}' not found in Premier League teams.")
+
+
+def _fmt_split_line(split_dict, is_home):
+    if is_home:
+        n = split_dict["h_n"]
+        if not n:
+            return "0H played"
+        gf, ga, cs = split_dict["h_gf"] / n, split_dict["h_ga"] / n, split_dict["h_cs"] * 100 / n
+        recent = ", ".join(split_dict["h_res"][-4:]) or "-"
+        return f"{n}H: {gf:.2f} GF/g, {ga:.2f} GA/g, {cs:.0f}% CS | Last H: {recent}"
+    n = split_dict["a_n"]
+    if not n:
+        return "0A played"
+    gf, ga, cs = split_dict["a_gf"] / n, split_dict["a_ga"] / n, split_dict["a_cs"] * 100 / n
+    recent = ", ".join(split_dict["a_res"][-4:]) or "-"
+    return f"{n}A: {gf:.2f} GF/g, {ga:.2f} GA/g, {cs:.0f}% CS | Last A: {recent}"
+
+
+def cmd_matchup(args):
+    boot = get_bootstrap(refresh=args.refresh)
+    fixtures = get_fixtures(refresh=args.refresh)
+    curr, nxt = get_current_and_next_gw(boot)
+    gw = args.gw or (nxt["id"] if nxt else (curr["id"] if curr else 1))
+    season = detect_season_label(boot)
+
+    teams_map = {t["id"]: t for t in boot["teams"]}
+    venue_model = build_venue_team_model(boot, fixtures)
+    joe_data = get_fpljoe_data(season, refresh=args.refresh)
+
+    gw_fixtures = [f for f in fixtures if f.get("event") == gw]
+    if not gw_fixtures:
+        print(f"No fixtures found for GW{gw}.")
+        return
+
+    used_sources = set()
+    if args.team:
+        target_tid = _resolve_club(teams_map, args.team)
+        club_fix = [f for f in gw_fixtures if f["team_h"] == target_tid or f["team_a"] == target_tid]
+        if not club_fix:
+            print(f"{teams_map[target_tid]['name']} has a BLANK in GW{gw}.")
+            return
+        print(f"# Matchup & Venue-Split Brief — {teams_map[target_tid]['name']} (GW{gw}, {season})")
+        for f in club_fix:
+            h, a = f["team_h"], f["team_a"]
+            hc, ac = teams_map[h]["short_name"], teams_map[a]["short_name"]
+            lh, la, phc, pac, att_h, def_h, att_a, def_a, src = resolve_match_projection(
+                gw, h, a, teams_map, venue_model, joe_data
+            )
+            used_sources.add(src)
+            phw, pdr, paw, top3 = match_outcome_probs(lh, la)
+            top_txt = ", ".join(f"{x}-{y} ({p*100:.0f}%)" for x, y, p in top3)
+            print(f"\n## {teams_map[h]['name']} ({hc}) vs {teams_map[a]['name']} ({ac}) [{src}]")
+            print(f"- **Projected Goals (λ):** {hc} `{lh:.2f}` vs {ac} `{la:.2f}` | **CS%:** {hc} `{phc*100:.0f}%` vs {ac} `{pac*100:.0f}%`")
+            print(f"- **Outcome Odds (Poisson):** {hc} `{phw*100:.0f}%` | Draw `{pdr*100:.0f}%` | {ac} `{paw*100:.0f}%` | **Top Scores:** {top_txt}")
+            print(f"- **Split FDR (1-5):** {hc} Att `{att_h}` / Def `{def_h}` (FPL `{f['team_h_difficulty']}`) | {ac} Att `{att_a}` / Def `{def_a}` (FPL `{f['team_a_difficulty']}`)")
+            print(f"- **{hc} Home Split:** {_fmt_split_line(venue_model['splits'][h], True)}")
+            print(f"- **{ac} Away Split:** {_fmt_split_line(venue_model['splits'][a], False)}")
+
+            rev = [
+                rf for rf in fixtures
+                if rf.get("finished") and rf.get("team_h") == a and rf.get("team_a") == h and rf.get("team_h_score") is not None
+            ]
+            if rev:
+                for rf in rev:
+                    print(f"- **Current-Season Reverse Fixture (GW{rf.get('event')}):** {ac} {rf['team_h_score']}–{rf['team_a_score']} {hc}")
+            else:
+                print("- **Current-Season Reverse Fixture:** Not yet played.")
+            print("- **H2H Guidance:** Weight current-season Venue Splits + Poisson λ/CS% first; check last 2–4 PL meetings via web search only as a CS/bogey-team tie-breaker for 50/50 Captaincy or Defender calls.")
+    else:
+        print(f"# GW{gw} Matchup Probabilities & Venue-Split FDR ({season})")
+        print("| Match | ProjG (H-A) | CS% (H/A) | W / D / L % | Top Score | H Split (Att/Def FDR) | A Split (Att/Def FDR) | Src |")
+        print("|:---|:---:|:---:|:---:|:---:|:---|:---|:---|")
+        alerts = []
+        for f in gw_fixtures:
+            h, a = f["team_h"], f["team_a"]
+            hc, ac = teams_map[h]["short_name"], teams_map[a]["short_name"]
+            lh, la, phc, pac, att_h, def_h, att_a, def_a, src = resolve_match_projection(
+                gw, h, a, teams_map, venue_model, joe_data
+            )
+            used_sources.add(src)
+            phw, pdr, paw, top3 = match_outcome_probs(lh, la)
+            top_sc = f"{top3[0][0]}-{top3[0][1]} ({top3[0][2]*100:.0f}%)"
+            hs, as_ = venue_model["splits"][h], venue_model["splits"][a]
+            h_ga = hs["h_ga"] / hs["h_n"] if hs["h_n"] else 0.0
+            a_ga = as_["a_ga"] / as_["a_n"] if as_["a_n"] else 0.0
+            h_gf = hs["h_gf"] / hs["h_n"] if hs["h_n"] else 0.0
+            a_gf = as_["a_gf"] / as_["a_n"] if as_["a_n"] else 0.0
+            h_split_txt = f"{h_gf:.1f}/{h_ga:.1f} ({att_h}/{def_h})"
+            a_split_txt = f"{a_gf:.1f}/{a_ga:.1f} ({att_a}/{def_a})"
+            print(f"| {hc} v {ac} | {lh:.2f}-{la:.2f} | {phc*100:.0f}%/{pac*100:.0f}% | {phw*100:.0f}/{pdr*100:.0f}/{paw*100:.0f} | {top_sc} | {h_split_txt} | {a_split_txt} | {src} |")
+
+            if abs(att_h - def_h) >= 2:
+                alerts.append(f"{hc} vs {ac}: Split FDR divergence for {hc} (Att `{att_h}` vs Def `{def_h}`)")
+            if abs(att_a - def_a) >= 2:
+                alerts.append(f"{hc} vs {ac}: Split FDR divergence for {ac} (Att `{att_a}` vs Def `{def_a}`)")
+            for tid_chk, code_chk in ((h, hc), (a, ac)):
+                sp = venue_model["splits"][tid_chk]
+                if sp["h_n"] >= 4 and sp["a_n"] >= 4:
+                    ga_diff = (sp["a_ga"] / sp["a_n"]) - (sp["h_ga"] / sp["h_n"])
+                    if abs(ga_diff) >= 0.75:
+                        side = "leakier Away" if ga_diff > 0 else "leakier Home"
+                        alerts.append(f"{code_chk} venue swing: {side} ({sp['h_ga']/sp['h_n']:.2f} H GA/g vs {sp['a_ga']/sp['a_n']:.2f} A GA/g)")
+
+        if alerts:
+            print("\n## Venue-Split & Role-FDR Alerts")
+            for al in dict.fromkeys(alerts):
+                print(f"- {al}")
+
+    fb_note = _projection_fallback_note(joe_data, used_sources)
+    if fb_note:
+        print(f"\n{fb_note}")
+    src_line = f"{FPL_BASE}/fixtures/ & /bootstrap-static/"
+    if joe_data:
+        src_line += f" + fpljoe.com (snapshot {joe_data.get('snapshot_ts')})"
+    print(f"\nSource: {src_line} | Fetched: {utc_now_str()}")
+
+
 def main():
     p = argparse.ArgumentParser(description="FPL Guru low-token CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -845,6 +1465,11 @@ def main():
     sl.add_argument("--top", type=int, default=4)
     sl.add_argument("--refresh", action="store_true")
 
+    sm = sub.add_parser("matchup", help="GW Poisson probabilities, Clean Sheet %, and Home/Away splits")
+    sm.add_argument("--gw", type=int, help="Target Gameweek (defaults to next GW)")
+    sm.add_argument("--team", help="Filter for one club (e.g. ARS or Arsenal) for full venue split & reverse fixture")
+    sm.add_argument("--refresh", action="store_true")
+
     args = p.parse_args()
     dispatch = {
         "profile": cmd_profile,
@@ -854,6 +1479,7 @@ def main():
         "prices": cmd_prices,
         "injury": cmd_injury,
         "league": cmd_league,
+        "matchup": cmd_matchup,
     }
     try:
         dispatch[args.cmd](args)

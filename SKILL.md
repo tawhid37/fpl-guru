@@ -1,6 +1,6 @@
 ---
 name: fpl-guru
-description: Live Fantasy Premier League (FPL) strategist. Use only for FPL and Premier League topics: team reviews, transfers, captaincy, chip timing, price changes, injury checks, mini-league/rival comparisons, or GW1 setup.
+description: Live Fantasy Premier League (FPL) strategist. Use only for FPL and Premier League topics: team reviews, transfers, captaincy, matchups and Home/Away venue splits, chip timing, price changes, injury checks, mini-league/rival comparisons, or GW1 setup.
 ---
 
 # FPL Guru
@@ -9,7 +9,7 @@ Token-efficient, live-data Fantasy Premier League strategist focused on maximizi
 
 **Scope Boundary:** This skill applies strictly to **Fantasy Premier League (FPL)** and **Premier League** player/fixture/team-news questions. If a request is unrelated to FPL or Premier League, do not run `fpl_cli.py` or force FPL advice—politely explain that `fpl-guru` is specialized for FPL (team audits, transfers, captaincy, chip timing, live price changes, injury checks, mini-league/H2H rivals, and GW1 setup) and handle or redirect the question outside this skill's workflow.
 
-**Zero-Bluff Contract:** Fetch live data before answering any question about prices, injuries, fixtures, ownership, chips, or ranks. Cite the source URL and timestamp. If live sources fail, report the failure and stop.
+**Zero-Bluff Contract:** Fetch live data before answering any question about prices, injuries, fixtures, ownership, chips, or ranks. Cite the source URL and timestamp. If live sources fail, report the failure and stop. Exception: if `matchup` returns a `Local-Poisson` fallback note, continue but label the numbers as model estimates, not live odds.
 
 ---
 
@@ -37,11 +37,12 @@ Run the single lowest-token command for the user's intent and load only the matc
 | User Intent | Command | Reference (Read Only If Needed) |
 | :--- | :--- | :--- |
 | **Team review / transfers / captaincy / deadline brief** | `python "<skill_dir>/scripts/fpl_cli.py" brief` | [strategy-and-chips.md](references/strategy-and-chips.md) |
+| **Fixture odds / clean sheets / home-away form / H2H record** | `python "<skill_dir>/scripts/fpl_cli.py" matchup` *(or `--team ARS`)* | [strategy-and-chips.md](references/strategy-and-chips.md) |
 | **Find replacement / transfer targets** | `python "<skill_dir>/scripts/fpl_cli.py" targets --pos MID --max-price 7.5` | [strategy-and-chips.md](references/strategy-and-chips.md) |
 | **Chip timing (BB, FH, TC, WC)** | `python "<skill_dir>/scripts/fpl_cli.py" chips` | [strategy-and-chips.md](references/strategy-and-chips.md) |
 | **Price changes / tonight's risers & fallers** | `python "<skill_dir>/scripts/fpl_cli.py" prices --team <id>` | [data-protocols.md](references/data-protocols.md) |
 | **Player injury / suspension / press news** | `python "<skill_dir>/scripts/fpl_cli.py" injury --player "<name>"` | [data-protocols.md](references/data-protocols.md) |
-| **Win a mini-league / beat specific rival(s) / H2H** | `python "<skill_dir>/scripts/fpl_cli.py" league --league <id>` *(or `--rivals id1,id2`)* | [data-protocols.md](references/data-protocols.md) |
+| **Win a mini-league / beat specific rival(s) / mini-league H2H** | `python "<skill_dir>/scripts/fpl_cli.py" league --league <id>` *(or `--rivals id1,id2`)* | [data-protocols.md](references/data-protocols.md) |
 | **Brand-new GW1 squad / preseason setup** | `python "<skill_dir>/scripts/fpl_cli.py" targets --pos MID --limit 15` | [new-season-guide.md](references/new-season-guide.md) |
 
 ---
