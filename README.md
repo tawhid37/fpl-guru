@@ -26,6 +26,7 @@ Paste your FPL team link and ask anything in plain **English, Bangla, or Banglis
 ## What It Helps You Win
 
 - **Weekly Transfers & Captaincy:** Tells you who to buy, who to bench, who to captain, and whether a `-4` hit is actually worth it.
+- **Matchup Odds & Home/Away Splits:** Checks projected goals, Clean Sheet %, Win/Draw/Loss probabilities, split Attacker vs Defender FDR, and Home vs Away club splits (`matchup`).
 - **Chip Timing Planner:** Finds the best Gameweeks to play your **Bench Boost, Free Hit, Triple Captain, and Wildcard** before they expire.
 - **Tonight's Price Rise & Fall Alerts:** Warns you before players in your squad drop in value or your targets go up tonight.
 - **Verified Injury & Press News:** Checks official FPL flags alongside manager press conferences and major sports news — no fake rumors.
@@ -66,11 +67,13 @@ That's it! Your AI assistant will download and set everything up automatically.
 - *"Will Saka play this weekend? Check the latest injury and press conference news."*
 - *"How can I catch #1 in my mini-league over the next 4 Gameweeks?"*
 - *"Compare my team with rival `987654` for this week."*
+- *"Which teams have the best clean-sheet chance this Gameweek?"*
 - *"Help me build an optimal Gameweek 1 squad for the new season."*
 
 ### Bangla / Banglish Examples (বাংলা / বাংলিশ)
 - *"Amar FPL team check koro: `https://fantasy.premierleague.com/en/entry/123456/event/1` — ei week-e best transfer ar captain ke hobe?"*
 - *"Ajke raate kon player-er price barar ba komar chance ache?"*
+- *"Ei gameweek e kon team er clean sheet chance beshi?"*
 - *"আমার মিনি-লিগের #১ জনকে কীভাবে বিট করবো আগামী ৪ গেমউইকে?"*
 
 > **Note:** FPL Guru is built strictly for Fantasy Premier League and Premier League topics. If you ask something unrelated, it will politely let you know what it can help with instead of giving off-topic guesses.
@@ -99,7 +102,7 @@ That's it! Your AI assistant will download and set everything up automatically.
   ```
 
 ### Technical Highlights
-- **Zero Dependencies & Zero API Keys:** Runs on Python 3 standard library (`scripts/fpl_cli.py`) using public FPL APIs, `livefpl.us`, Fantasy Football Scout SSR pages, and BBC/Guardian/Sky RSS feeds. Falls back to direct HTTP/web lookups if Python is not installed.
+- **Zero Dependencies & Zero API Keys:** Runs on Python 3 standard library (`scripts/fpl_cli.py`) using public FPL APIs, `fpljoe.com` sharp-market odds (with a self-contained Poisson + Home/Away fallback engine), `livefpl.us`, Fantasy Football Scout SSR pages, and BBC/Guardian/Sky RSS feeds. Falls back to direct HTTP/web lookups if Python is not installed.
 - **90%+ Token Reduction:** Compresses ~2MB+ raw `bootstrap-static` JSON into compact 20–40 line Markdown summaries with a 30-minute local cache (`~/.fpl-guru/cache/`).
 - **Private Local State:** Your saved Team ID, playstyle, and cache stay locally in `~/.fpl-guru/profile.json`—never inside the skill repo.
 - **Progressive Disclosure:** Tight `SKILL.md` router loads specialized `references/` files only for the active branch.
@@ -114,6 +117,8 @@ fpl-guru/
 │   ├── data-protocols.md       # Price, injury, league & API verification rules
 │   ├── strategy-and-chips.md   # Chip timing, DEFCON/BPS meta & transfer EV math
 │   └── new-season-guide.md     # GW1 squad building & early-season roadmap
+├── tests/
+│   └── test_poisson_and_matchup.py  # Offline unit tests for projection fallbacks
 └── scripts/
     └── fpl_cli.py              # Zero-dependency Python 3 data & compression engine
 ```
